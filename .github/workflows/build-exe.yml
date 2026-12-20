@@ -1,0 +1,37 @@
+name: Build EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requirements & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          if (Test-Path "PixelLedModuleSimulator/requirements.txt") {
+            pip install -r PixelLedModuleSimulator/requirements.txt
+          }
+          pip install pyinstaller
+
+      - name: Run build_exe.bat
+        working-directory: PixelLedModuleSimulator
+        run: cmd /c build_exe.bat
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: PixelLedModuleSimulator-EXE
+          path: PixelLedModuleSimulator/dist/*.exe
+          archive: false
