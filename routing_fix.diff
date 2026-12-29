@@ -1,0 +1,154 @@
+diff -ruN -x __pycache__ /tmp/before3/pixelgen/layout.py ./pixelgen/layout.py
+--- /tmp/before3/pixelgen/layout.py	2026-12-29 08:40:32.743012167 +0000
++++ ./pixelgen/layout.py	2026-12-29 12:07:14.048799966 +0000
+@@ -33,6 +33,8 @@
+ 
+ 
+ # ----------------------------------------------------------------------------- types
++from .routing import route_inner
++
+ @dataclass
+ class Pixel:
+     x: float
+@@ -585,7 +587,7 @@
+                    f"{min_c2c:g} mm - circles overlap in the drawing (use LedEdit 'fully accurate' import).")
+ 
+     c_o = p.wall_margin + d / 2
+-    c_i = c_o + d + max(0.0, p.zone_gap)
++    c_i = c_o + min_c2c + max(0.0, p.zone_gap)
+ 
+     est = sum(g.length for g in shapes) / o_pitch + sum(g.area for g in shapes) / (0.8 * i_pitch ** 2)
+     if est > MAX_PIXELS:
+@@ -693,10 +695,22 @@
+         if seq:
+             cur_o = seq[-1]
+         outer_pts.append(seq)
+-        seq = order_inner(inner_units[si], p.inner_pattern, p.inner_order, cur_i)
++    # single line (border then fill): the fill starts next to where the border ends
++    if p.wiring == "linked" and p.linked_order == "outer_first" and p.chain_scope != "letter":
++        cur_i = cur_o
++    bridges = 0
++    for si, g in enumerate(shapes):
++        if p.inner_pattern == "rings":
++            seq, n = route_inner(g, inner_units[si], outer_pts[si][-1] if p.wiring == "linked"
++                                 and p.chain_scope == "letter" and outer_pts[si] else cur_i)
++            bridges += n
++        else:
++            seq = order_inner(inner_units[si], p.inner_pattern, p.inner_order, cur_i)
+         if seq:
+             cur_i = seq[-1]
+         inner_pts.append(seq)
++    if bridges:
++        log.append(f"Wiring: {bridges} fill jump(s) cross a hole or gap; check these bridges.")
+ 
+     def px(zone, si, pts):
+         return [Pixel(x, y, zone, si) for x, y in pts]
+@@ -748,6 +762,11 @@
+             next_port += 1
+ 
+     # ---- optional: force the total module count, optional: flip every chain -------------
++    limit = int(p.max_per_port)
++    wanted = 1 if p.wiring == "linked" else 2
++    if limit and p.chain_scope != "letter" and len(chains) > wanted:
++        log.append(f"WARNING: design needs {len(chains)} ports at {limit} pixels each, more than the "
++                   f"{wanted}-port controller has. Raise the pitch or use more controllers.")
+     count_info = {"requested": 0, "before": sum(len(c.pixels) for c in chains), "added": 0,
+                   "removed": 0, "capacity": None}
+     # exact per-section counts: drop any surplus, spread evenly along the wiring order
+diff -ruN -x __pycache__ /tmp/before3/pixelgen/params.py ./pixelgen/params.py
+--- /tmp/before3/pixelgen/params.py	2026-12-29 08:40:32.742778669 +0000
++++ ./pixelgen/params.py	2026-12-29 08:40:32.959413233 +0000
+@@ -255,7 +255,7 @@
+           "Clear gap between border modules and fill modules.", (), 0, 200),
+     Field("Inner fill", "inner_order", "Fill wiring order", "choice",
+           "Serpentine rows or nearest-neighbour chain.",
+-          (("rows", "Serpentine rows"), ("nearest", "Nearest neighbour"))),
++          (("rows", "Auto (ring-by-ring / rows)"), ("nearest", "Nearest neighbour"))),
+     # ---------------- Wiring ----------------
+     Field("Wiring / ports", "wiring", "Border vs fill wiring", "choice",
+           "Separate = own port(s) for border and fill. Linked = one continuous chain.",
+diff -ruN -x __pycache__ /tmp/before3/pixelgen/routing.py ./pixelgen/routing.py
+--- /tmp/before3/pixelgen/routing.py	1970-01-01 00:00:00.000000000 +0000
++++ ./pixelgen/routing.py	2026-12-29 12:07:14.048162049 +0000
+@@ -0,0 +1,31 @@
++"""Hole-safe, ring-by-ring wiring order for contour-offset fill."""
++import numpy as np
++from shapely.geometry import LineString
++from shapely.prepared import prep
++
++
++def route_inner(shape, units, cur):
++    """Route one letter's rings. Outer rings first; a ring is only entered by a wire that stays on material.
++    Returns (points, bridges), where bridges counts unavoidable jumps over a hole or gap."""
++    rings = [(u.order, list(u.pts)) for u in units if u.pts]
++    solid = prep(shape.buffer(1.0))
++    out, bridges = [], 0
++    while rings:
++        near = []                                   # (level, distance, ring, start index)
++        for ri, (level, pts) in enumerate(rings):
++            d = ((np.asarray(pts) - np.asarray(cur)) ** 2).sum(1)
++            near.extend((level, d[k], ri, int(k)) for k in np.argsort(d)[:80])
++        near.sort()
++        pick = next((c for c in near
++                     if not out or solid.covers(LineString([cur, rings[c[2]][1][c[3]]]))), None)
++        if pick is None:
++            pick, bridges = min(near, key=lambda c: c[1]), bridges + 1
++        _lvl, _d, ri, k = pick
++        pts = rings.pop(ri)[1]
++        a, b = pts[k:] + pts[:k], pts[k::-1] + pts[:k:-1]        # both directions from the seam
++        bad = lambda seq: sum(not solid.covers(LineString(s)) for s in zip(seq, seq[1:]))
++        seq = min((a, b), key=bad)
++        bridges += bad(seq)
++        out.extend(seq)
++        cur = out[-1]
++    return out, bridges
+diff -ruN -x __pycache__ /tmp/before3/ui_layout.py ./ui_layout.py
+--- /tmp/before3/ui_layout.py	2026-12-29 08:40:32.741404009 +0000
++++ ./ui_layout.py	2026-12-29 12:08:48.225268094 +0000
+@@ -185,6 +185,16 @@
+             f"fill needs strokes >= {2 * c_i:g} mm")
+ 
+     def _on_change(self, name: str):
++        if name in ("inner_pitch", "module_dia", "min_gap") and self.collect_params():
++            p = self.collect_params()
++            low = p.module_dia + max(0.0, p.min_gap)
++            if name == "inner_pitch":
++                self.panel.set_value("inner_target", 0)      # a typed pitch wins over an old count
++            if p.inner_pitch < low:
++                self.panel.set_value("inner_pitch", low)
++                self.mode_bar.hint.set(f"Fill pitch raised to {low:g} mm (module diameter + min gap)")
++            elif p.inner_pitch > low:
++                self.mode_bar.hint.set("")
+         self._update_hint()
+         if not (self.auto_var.get() and self.shapes):
+             return
+diff -ruN -x __pycache__ /tmp/before3/ui_placement.py ./ui_placement.py
+--- /tmp/before3/ui_placement.py	2026-12-29 08:40:32.929437236 +0000
++++ ./ui_placement.py	2026-12-29 12:07:14.048534988 +0000
+@@ -30,6 +30,13 @@
+                     entry.bind(event, lambda _e, z=z, k=kind: self._commit(z, k))
+             self.cols[z] = {"box": box, "how": how, "target": num, "pitch": gap, "gap_entry": g, "shown": {}}
+         self.counts, self.info = {}, {}
++        self.ports, self.hint = tk.StringVar(), tk.StringVar()
++        row = ttk.Frame(self)
++        row.grid(row=2, column=0, columnspan=2, sticky="w")
++        for text, v in (("Single port (P1, max 1024)", "single"), ("Dual port (P1 border, P2 fill, max 512)", "dual")):
++            ttk.Radiobutton(row, text=text, value=v, variable=self.ports,
++                            command=self._set_ports).pack(side="left", padx=4)
++        ttk.Label(row, textvariable=self.hint).pack(side="left", padx=8)
+ 
+     def _push(self, new):
+         """Write only real changes, so a refresh can never trigger another one."""
+@@ -40,6 +47,12 @@
+                 self.ws.panel.set_value(k, v)
+             self.ws._on_change(next(iter(changed)))
+ 
++    def _set_ports(self):
++        single = self.ports.get() == "single"
++        self._push({"wiring": "linked" if single else "separate", "linked_order": "outer_first",
++                    "chain_scope": "sign", "max_per_port": 1024 if single else 512,
++                    "outer_first_port": 1, "inner_first_port": 0})
++
+     def _set_mode(self):
+         self._push({"outer_enabled": self.mode.get() != "combined", "inner_enabled": True})
+ 
