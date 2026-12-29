@@ -1,0 +1,3 @@
+-r requirements.txt
+pyinstaller>=6.0
+matplotlib   # only needed by samples/make_sample.py
